@@ -41,6 +41,21 @@ def test_delivery_bits_and_fused_mapping_are_preserved(monkeypatch):
     assert isinstance(ordinary.quant_method, UnquantizedLinearMethod)
 
 
+def test_validate_model_targets_checks_installed_native_methods():
+    config = native_mx.H3NativeMXConfig({"blocks.0.attn.qkv_proj": 4})
+    model = nn.Module()
+    model.blocks = nn.ModuleList([nn.Module()])
+    model.blocks[0].attn = nn.Module()
+    model.blocks[0].attn.qkv_proj = nn.Module()
+    model.blocks[0].attn.qkv_proj.quant_method = native_mx.NativeMXLinearMethod(4)
+
+    config.validate_model_targets(model)
+
+    model.blocks[0].attn.qkv_proj.quant_method = UnquantizedLinearMethod()
+    with pytest.raises(ValueError, match=r"missing=\['blocks.0.attn.qkv_proj'\]"):
+        config.validate_model_targets(model)
+
+
 def test_fused_mixed_schemes_fail_before_loading():
     description = {
         "transformer_blocks.2.attn.to_q.weight": "W4A4_MXFP4_DUALSCALE",

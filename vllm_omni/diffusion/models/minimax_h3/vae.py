@@ -416,7 +416,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         super().__init__()
         self._device_target = device
         self.stack_decode_tiles = bool(stack_decode_tiles)
-        self._pin_memory = pin_memory
+        self._pin_memory = pin_memory and not (device.type == "npu" and offline_checkpoint is not None)
         self.encode_only = bool(encode_only)
         self.decode_only = bool(decode_only)
         if self.encode_only and self.decode_only:
@@ -561,10 +561,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         the checkpoint's structure is not discoverable, fall back to
         whole-module staging (the previous single-stager behavior).
         """
-        # Eagerly pinning every VAE storage on every NPU rank can exhaust
-        # the runtime host allocator despite ample pageable host RAM. Keep
-        # identical CPU masters and let the stager copy them synchronously.
-        pin_memory = getattr(self, "_pin_memory", True) and device.type != "npu"
+        # Offline NPU checkpoints use pageable CPU masters: eagerly pinning
+        # every VAE storage on every rank can exhaust the runtime host allocator.
+        # Ordinary snapshot loading preserves the caller's pin_memory choice.
+        pin_memory = getattr(self, "_pin_memory", True)
         part_names = ("encoder", "quant_conv", "post_quant_conv", "decoder")
         if all(isinstance(getattr(self.model, name, None), nn.Module) for name in part_names):
             self._encoder_stager = PinnedModuleStager(
@@ -1481,6 +1481,7 @@ class MiniMaxH3AudioVAE(nn.Module):
     ) -> None:
         super().__init__()
         self._device_target = device
+        self._pin_memory = pin_memory and not (device.type == "npu" and offline_checkpoint is not None)
         self.encode_only = bool(encode_only)
         self.decode_only = bool(decode_only)
         if self.encode_only and self.decode_only:
@@ -1510,7 +1511,7 @@ class MiniMaxH3AudioVAE(nn.Module):
             self._stager = PinnedModuleStager(
                 self.remote,
                 device,
-                pin_memory=pin_memory and device.type != "npu",
+                pin_memory=self._pin_memory,
             )
         self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])

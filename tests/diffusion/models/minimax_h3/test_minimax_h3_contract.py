@@ -2844,8 +2844,11 @@ def test_video_vae_can_load_on_cpu_for_staged_gpu_residency(monkeypatch):
     assert video_vae._device_target.type == "meta"
 
 
-@pytest.mark.parametrize("device_type, pin_memory", [("cuda", True), ("npu", False)])
-def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch, device_type, pin_memory):
+@pytest.mark.parametrize(
+    "device_type, offline, pin_memory",
+    [("cuda", False, True), ("npu", False, True), ("npu", True, False)],
+)
+def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch, device_type, offline, pin_memory):
     from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 
     class FakeRemote(torch.nn.Module):
@@ -2869,12 +2872,14 @@ def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch, devi
         "_load_remote_component",
         lambda _path, _config, *, trust_remote_code: FakeRemote(),
     )
+    monkeypatch.setattr(vae_module, "_load_offline_video_vae", lambda *_args: FakeRemote())
     monkeypatch.setattr(vae_module, "PinnedModuleStager", stager_cls)
 
     video_vae = vae_module.MiniMaxH3VideoVAE(
         "unused",
         device=torch.device(device_type),
         load_device=torch.device("cpu"),
+        offline_checkpoint=SimpleNamespace(execution_mode="dequantize") if offline else None,
     )
     video_vae.load_to_device()
     video_vae.offload_to_cpu()
@@ -2886,6 +2891,93 @@ def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch, devi
     )
     stager.load.assert_called_once_with()
     stager.offload.assert_called_once_with()
+
+
+@pytest.mark.parametrize("offline, pin_memory", [(False, True), (True, False)])
+def test_audio_vae_scopes_npu_pin_memory_suppression_to_offline(monkeypatch, offline, pin_memory):
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    class FakeRemote(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(1, 1)
+
+    stager = Mock()
+    stager_cls = Mock(return_value=stager)
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda _path: {"sample_rate": 32000})
+    monkeypatch.setattr(
+        vae_module,
+        "_load_remote_component",
+        lambda _path, _config, *, trust_remote_code: FakeRemote(),
+    )
+    monkeypatch.setattr(vae_module, "_load_offline_audio_vae", lambda *_args: FakeRemote())
+    monkeypatch.setattr(vae_module, "PinnedModuleStager", stager_cls)
+
+    audio_vae = vae_module.MiniMaxH3AudioVAE(
+        "unused",
+        device=torch.device("npu"),
+        load_device=torch.device("cpu"),
+        offline_checkpoint=SimpleNamespace(execution_mode="dequantize") if offline else None,
+    )
+
+    stager_cls.assert_called_once_with(audio_vae.remote, torch.device("npu"), pin_memory=pin_memory)
+
+
+@pytest.mark.parametrize(
+    "vae_cls_name, builder_name",
+    [
+        ("MiniMaxH3VideoVAE", "_build_video_vae_model"),
+        ("MiniMaxH3AudioVAE", "_build_audio_vae_model"),
+    ],
+)
+def test_offline_vae_skeleton_loaders_install_native_mx(monkeypatch, vae_cls_name, builder_name):
+    from vllm_omni.diffusion.models.minimax_h3 import native_mx as native_mx_module
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    events: list[tuple[Any, ...]] = []
+    model = torch.nn.Linear(1, 1)
+
+    class FakeComponent(torch.nn.Module):
+        def __init__(self, wrapped_model):
+            super().__init__()
+            self.model = wrapped_model
+
+    config = {"latent_channels": 1, "latents_mean": [0.0], "latents_std": [1.0], "sample_rate": 32000}
+    checkpoint = SimpleNamespace(execution_mode="native_mx")
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda _path: config)
+    monkeypatch.setattr(
+        vae_module,
+        builder_name,
+        lambda path, actual_config: _append_and_return(events, ("build", path, actual_config), (FakeComponent, model)),
+    )
+    monkeypatch.setattr(
+        vae_module,
+        "load_offline_vae_weights",
+        lambda actual_model, actual_checkpoint: _append_and_return(
+            events, ("weights", actual_model, actual_checkpoint), None
+        ),
+    )
+    monkeypatch.setattr(
+        native_mx_module,
+        "install_native_mx_vae",
+        lambda actual_model, actual_checkpoint, device: _append_and_return(
+            events, ("native", actual_model, actual_checkpoint, device), 1
+        ),
+    )
+
+    vae = getattr(vae_module, vae_cls_name)(
+        "unused",
+        device=torch.device("cpu"),
+        offline_checkpoint=checkpoint,
+    )
+
+    assert events == [
+        ("build", "unused", config),
+        ("weights", model, checkpoint),
+        ("native", model, checkpoint, torch.device("cpu")),
+    ]
+    assert not model.training
+    assert vae.model is model
 
 
 def test_remote_component_refuses_untrusted_checkpoint_code(monkeypatch):

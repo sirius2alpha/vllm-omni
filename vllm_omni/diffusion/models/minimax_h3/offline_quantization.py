@@ -125,6 +125,8 @@ class OfflineComponentCheckpoint:
             )
             if (self.path / name).is_file()
         ]
+        if len(indices) > 1:
+            raise ValueError(f"multiple safetensors index files in {self.path}: {[p.name for p in indices]}")
         index = json.loads(indices[0].read_text(encoding="utf-8"))["weight_map"] if indices else None
         filenames = (
             sorted(set(index.values()))
@@ -278,7 +280,13 @@ def resolve_offline_components(
     if mode not in {"native", "native_auto", "dequantize", "native_mx"}:
         raise ValueError("offline execution_mode must be native_auto, native_mx, or dequantize")
     if mode != "dequantize":
-        family = resolve_npu_quant_family()
+        try:
+            family = resolve_npu_quant_family()
+        except ModuleNotFoundError as exc:
+            raise ValueError(
+                "native MX offline execution requires an Ascend NPU with torch_npu; "
+                "use execution_mode='dequantize' for CPU weight reconstruction"
+            ) from exc
         if mode in {"native", "native_auto"}:
             mode = "native_" + family
         elif mode != "native_" + family:

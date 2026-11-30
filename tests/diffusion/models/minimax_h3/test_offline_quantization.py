@@ -90,6 +90,21 @@ def test_native_auto_selects_mx_for_a5(tmp_path, monkeypatch):
     assert checkpoints["transformer"].schemes == {"W8A8_MXFP8"}
 
 
+def test_native_mode_without_torch_npu_raises_configuration_error(tmp_path, monkeypatch):
+    error = ModuleNotFoundError("No module named 'torch_npu'")
+
+    def missing_torch_npu():
+        raise error
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.offline_quantization.resolve_npu_quant_family",
+        missing_torch_npu,
+    )
+    with pytest.raises(ValueError, match="Ascend NPU.*dequantize") as exc_info:
+        resolve_offline_components({"path": str(tmp_path)})
+    assert exc_info.value.__cause__ is error
+
+
 def test_missing_dual_scale_falls_back_to_single_scale(tmp_path):
     tensors = {
         "proj.weight": torch.full((1, 16), 0x22, dtype=torch.uint8),
@@ -169,6 +184,15 @@ def test_index_cannot_escape_checkpoint_directory(tmp_path):
     )
     with pytest.raises(ValueError, match="invalid or missing"):
         OfflineComponentCheckpoint(path)
+
+
+def test_multiple_weight_indices_are_rejected(tmp_path):
+    path = _mx8(tmp_path / "mx8", shard_scales=True)
+    (path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
+    with pytest.raises(ValueError, match="multiple safetensors index files") as exc_info:
+        OfflineComponentCheckpoint(path)
+    assert "model.safetensors.index.json" in str(exc_info.value)
+    assert "quant_model_weights.safetensors.index.json" in str(exc_info.value)
 
 
 def test_vae_overlay_is_strict_and_uses_reconstructed_weights(tmp_path):
@@ -267,6 +291,109 @@ def test_mxfp8_partial_last_group_matches_delivered_vae(tmp_path):
     weights = dict(OfflineComponentCheckpoint(path).iter_weights(dequantize=True))
     torch.testing.assert_close(weights["proj.weight"], torch.tensor([[0.5], [2.0]]).expand(2, 24))
     torch.testing.assert_close(weights["proj.bias"], tensors["proj.bias"])
+
+
+def test_pipeline_wires_native_offline_component_contract(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+    from vllm_omni.diffusion.models.minimax_h3.native_mx import H3NativeMXConfig, NativeMXLinearMethod
+
+    model_path = tmp_path / "model" / "FL2VA"
+    for component in ("transformer", "video_vae", "audio_vae"):
+        (model_path / component).mkdir(parents=True, exist_ok=True)
+    (model_path / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "MiniMaxH3Pipeline",
+                "_minimax_h3": {
+                    "partition": "fl2va",
+                    "tasks": ["t2va", "fl2va"],
+                    "sigma_shift_scales": {"video": 12.0, "audio": 3.0},
+                },
+            }
+        )
+    )
+    checkpoint_path = _mx8(tmp_path / "offline")
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.offline_quantization.resolve_npu_quant_family",
+        lambda *_: "mx",
+    )
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cpu"))
+
+    quant_configs = []
+
+    class FakeDiT(torch.nn.Module):
+        def __init__(self, _od_config, *, quant_config, diffusers_weights):
+            super().__init__()
+            quant_configs.append(quant_config)
+            self.quant_config = quant_config
+            self.diffusers_weights = diffusers_weights
+            self.proj = torch.nn.Module()
+            self.proj.quant_method = NativeMXLinearMethod(quant_config.targets["proj"])
+
+    component_options = {}
+
+    def component_factory(name):
+        def create(_path, *args, **kwargs):
+            component_options[name] = kwargs
+            return torch.nn.Module()
+
+        return create
+
+    monkeypatch.setattr(pipeline_module, "MiniMaxH3DiTModel", FakeDiT)
+    monkeypatch.setattr(pipeline_module, "MiniMaxH3VideoVAE", component_factory("video_vae"))
+    monkeypatch.setattr(pipeline_module, "MiniMaxH3AudioVAE", component_factory("audio_vae"))
+
+    od_config = OmniDiffusionConfig(
+        model=str(model_path.parent),
+        task_type="fl2va",
+        quantization_config=None,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+        additional_config={
+            "offline_quantization": {
+                "components": {
+                    "transformer": str(checkpoint_path),
+                    "video_vae": str(checkpoint_path),
+                    "audio_vae": str(checkpoint_path),
+                },
+            }
+        },
+    )
+    od_config.model_loaded["text_encoder"] = False
+
+    pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=od_config)
+
+    assert quant_configs == [pipeline.transformer.quant_config]
+    assert isinstance(quant_configs[0], H3NativeMXConfig)
+    assert quant_configs[0].targets == {"proj": 8}
+    assert pipeline.transformer._strict_offline_loading
+    assert pipeline.transformer.diffusers_weights is False
+    source = pipeline.weights_sources[0]
+    assert source.model_or_path == str(checkpoint_path)
+    assert source.weight_iterator_factory is not None
+    streamed = dict(source.weight_iterator_factory())
+    assert set(streamed) == {"proj.weight", "proj.bias"}
+    torch.testing.assert_close(streamed["proj.weight"], torch.tensor([[0.5], [2.0]]).expand(2, 32))
+    for name in ("video_vae", "audio_vae"):
+        checkpoint = component_options[name]["offline_checkpoint"]
+        assert checkpoint is pipeline._offline_checkpoints[name]
+        assert checkpoint.execution_mode == "native_mx"
+
+
+def test_strict_transformer_accepts_complete_weights():
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
+
+    model = object.__new__(MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model._strict_offline_loading = True
+    model.proj = torch.nn.Module()
+    model.proj.weight = torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+    model.proj.bias = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+    weights = [("proj.weight", torch.ones(2, 2)), ("proj.bias", torch.ones(2))]
+
+    assert model.load_weights(weights) == {"proj.weight", "proj.bias"}
+    torch.testing.assert_close(model.proj.weight, weights[0][1])
+    torch.testing.assert_close(model.proj.bias, weights[1][1])
 
 
 @pytest.mark.parametrize("invalid", ["missing_weight", "unknown", "duplicate"])

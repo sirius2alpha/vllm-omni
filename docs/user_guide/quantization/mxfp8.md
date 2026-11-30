@@ -287,6 +287,10 @@ omni = Omni(
   modeling code without loading the original VAE weight file first, require
   both encoder and decoder enabled, and replace only quantized `nn.Linear`
   layers.
+- Real A5 kernel coverage in `tests/platforms/npu/quant/test_h3_native_mx.py`
+  is currently manual-only; the NPU CI pipelines do not yet have an A5 test
+  lane. Run `pytest tests/platforms/npu/quant/test_h3_native_mx.py` on one A5
+  device when changing the native MX kernels.
 - Currently requires a standalone native H3 partition without HSDP, host
   weight runtime, LoRA/fused adapters, replacement VAE decoders, or a combined
   FL2VA/Ref2VA model.

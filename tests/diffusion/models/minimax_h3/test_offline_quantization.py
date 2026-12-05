@@ -552,3 +552,62 @@ def test_require_native_family_rejects_non_npu_and_mismatched_family(monkeypatch
 
     monkeypatch.setattr(offline_module, "resolve_npu_quant_family", lambda _device=None: "mx")
     require_native_family("mx", torch.device("npu:0"))
+
+
+@pytest.mark.parametrize("scheme", ["W4A8_MXFP", "W4A8_MXFP4"])
+def test_w4a8_single_scale_scheme_accepted_and_dual_rejected(tmp_path, scheme):
+    tensors = {
+        "model.language_model.layers.0.mlp.down_proj.weight": torch.full((2, 16), 0x22, dtype=torch.uint8),
+        "model.language_model.layers.0.mlp.down_proj.weight_scale": torch.full((2, 1), 126, dtype=torch.uint8),
+        "model.language_model.layers.0.mlp.down_proj.mul_scale": torch.ones(32, dtype=torch.float32),
+    }
+    desc = {
+        "model.language_model.layers.0.mlp.down_proj.weight": scheme,
+        "model.language_model.layers.0.mlp.down_proj.weight_scale": scheme,
+        "model.language_model.layers.0.mlp.down_proj.mul_scale": "FLOAT",
+    }
+    ckpt = OfflineComponentCheckpoint(_checkpoint(tmp_path / "ok", tensors, desc))
+    assert ckpt.schemes == {scheme}
+    streamed = dict(ckpt.iter_weights())
+    assert set(streamed) == {
+        "model.language_model.layers.0.mlp.down_proj.weight",
+        "model.language_model.layers.0.mlp.down_proj.mul_scale",
+    }
+    torch.testing.assert_close(
+        streamed["model.language_model.layers.0.mlp.down_proj.weight"], torch.full((2, 32), 0.5)
+    )
+
+    bad_tensors = {
+        **tensors,
+        "model.language_model.layers.0.mlp.down_proj.weight_dual_scale": torch.ones((2, 1, 1), dtype=torch.float32),
+    }
+    bad_desc = {**desc, "model.language_model.layers.0.mlp.down_proj.weight_dual_scale": scheme}
+    with pytest.raises(ValueError, match="single-scale MXFP4 must not provide weight_dual_scale"):
+        OfflineComponentCheckpoint(_checkpoint(tmp_path / "bad", bad_tensors, bad_desc))
+
+
+def test_lut_unpack_and_reconstruct_matches_ldexp_reference():
+    raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+    scales = torch.arange(0, 16, dtype=torch.uint8).reshape(16, 1) * 15
+    unpacked = unpack_fp4(raw)
+    codes = torch.stack((raw & 15, raw >> 4), dim=-1).flatten(-2).long()
+    vals = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32)
+    ref_unpack = vals[codes & 7] * torch.where(codes & 8 != 0, -1.0, 1.0)
+    assert torch.equal(torch.signbit(unpacked), torch.signbit(ref_unpack))
+    torch.testing.assert_close(unpacked, ref_unpack, rtol=0.0, atol=0.0)
+
+    actual = reconstruct_mx_weight(raw, scales)
+    ref = torch.ldexp(ref_unpack.reshape(16, 1, 32), (scales.to(torch.int32) - 127).unsqueeze(-1)).flatten(1)
+    torch.testing.assert_close(actual, ref, rtol=0.0, atol=0.0)
+
+
+def test_resolve_offline_components_accepts_text_encoder(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.offline_quantization.resolve_npu_quant_family", lambda *_: "mx"
+    )
+    path = _mx8(tmp_path / "te")
+    checkpoints = resolve_offline_components(
+        {"components": {"text_encoder": str(path)}, "execution_mode": "native_mx"}
+    )
+    assert list(checkpoints) == ["text_encoder"]
+    assert checkpoints["text_encoder"].execution_mode == "native_mx"

@@ -25,7 +25,10 @@ logger = init_logger(__name__)
 MX8_SCHEME = "W8A8_MXFP8"
 MX4_DUAL_SCHEME = "W4A4_MXFP4_DUALSCALE"
 MX4_SINGLE_SCHEME = "W4A4_MXFP4"
-MX4_SCHEMES = frozenset({MX4_SINGLE_SCHEME, MX4_DUAL_SCHEME})
+MX4_W4A8_SCHEME = "W4A8_MXFP"
+MX4_W4A8_ALIAS_SCHEME = "W4A8_MXFP4"
+MX4_W4A8_SCHEMES = frozenset({MX4_W4A8_SCHEME, MX4_W4A8_ALIAS_SCHEME})
+MX4_SCHEMES = frozenset({MX4_SINGLE_SCHEME, MX4_DUAL_SCHEME, *MX4_W4A8_SCHEMES})
 MX_SCHEMES = frozenset({*MX4_SCHEMES, MX8_SCHEME})
 _FLOAT_DTYPES = {"F16", "BF16", "F32", "F64"}
 
@@ -66,13 +69,23 @@ def require_native_family(family: str, device: torch.device) -> None:
         raise ValueError(f"H3 native {family} weights are incompatible with the selected NPU")
 
 
+def _build_fp4_byte_lut() -> torch.Tensor:
+    vals = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32)
+    signed = torch.cat((vals, -vals))
+    b = torch.arange(256, dtype=torch.int64)
+    return torch.stack((signed[b & 15], signed[b >> 4]), dim=-1).contiguous()
+
+
+_FP4_BYTE_LUT = _build_fp4_byte_lut()
+_E8M0_SCALE_LUT = torch.ldexp(torch.ones(255, dtype=torch.float32), torch.arange(255, dtype=torch.int32) - 127)
+
+
 def unpack_fp4(weight: torch.Tensor) -> torch.Tensor:
     """Decode ModelSlim E2M1: the first K element occupies the low nibble."""
     if weight.dtype != torch.uint8 or weight.ndim != 2:
         raise ValueError("packed FP4 weight must be a uint8 matrix")
-    codes = torch.stack((weight & 15, weight >> 4), dim=-1).flatten(-2).long()
-    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device=weight.device)
-    return values[codes & 7] * torch.where(codes & 8 != 0, -1.0, 1.0)
+    lut = _FP4_BYTE_LUT if weight.device.type == "cpu" else _FP4_BYTE_LUT.to(weight.device)
+    return lut[weight.to(torch.int32)].flatten(-2)
 
 
 def reconstruct_mx_weight(
@@ -89,9 +102,8 @@ def reconstruct_mx_weight(
         # The delivered VAE includes K=24: its last group uses one scale
         # for the remaining elements, without padding the stored weight.
         numeric = torch.nn.functional.pad(numeric, (0, 32 - k % 32))
-    exponent = scale.to(torch.int32) - 127
-    # ldexp also handles E8M0=0 (2**-127), without a host float exponent cast.
-    blocks = torch.ldexp(numeric.reshape(*scale.shape, 32), exponent.unsqueeze(-1))
+    scale_lut = _E8M0_SCALE_LUT if scale.device.type == "cpu" else _E8M0_SCALE_LUT.to(scale.device)
+    blocks = numeric.reshape(*scale.shape, 32) * scale_lut[scale.to(torch.int32)].unsqueeze(-1)
     if dual_scale is not None:
         if dual_scale.ndim != 3 or dual_scale.shape[0] != scale.shape[0] or dual_scale.shape[-1] != 1:
             raise ValueError("dual scale must have shape [N, K/dual_block_size, 1]")
@@ -159,7 +171,7 @@ class OfflineComponentCheckpoint:
         records = {
             name: scheme
             for name, scheme in self.description.items()
-            if name.endswith((".weight", ".bias", ".weight_scale", ".weight_dual_scale"))
+            if name.endswith((".weight", ".bias", ".mul_scale", ".weight_scale", ".weight_dual_scale"))
         }
         if missing := records.keys() - self.tensors.keys():
             raise ValueError(f"offline description references missing tensors: {sorted(missing)[:8]}")
@@ -172,8 +184,8 @@ class OfflineComponentCheckpoint:
                     raise ValueError(f"quantized tensor {name} lacks a supported scheme")
                 continue
             module, _, kind = name.rpartition(".")
-            if kind == "bias" and spec.dtype in _FLOAT_DTYPES:
-                # ModelSlim can tag a floating bias with its linear's scheme.
+            if kind in {"bias", "mul_scale"} and spec.dtype in _FLOAT_DTYPES:
+                # ModelSlim can tag a floating bias/mul_scale with its linear's scheme.
                 continue
             if kind not in {"weight", "weight_scale", "weight_dual_scale"}:
                 raise ValueError(f"unsupported quantized tensor: {name}")
@@ -184,6 +196,8 @@ class OfflineComponentCheckpoint:
             expected_dtypes = {
                 MX8_SCHEME: {"F8_E4M3"},
                 MX4_SINGLE_SCHEME: {"U8"},
+                MX4_W4A8_SCHEME: {"U8"},
+                MX4_W4A8_ALIAS_SCHEME: {"U8"},
                 MX4_DUAL_SCHEME: {"U8"},
             }[scheme]
             if spec.dtype not in expected_dtypes or len(spec.shape) != 2:
@@ -219,7 +233,7 @@ class OfflineComponentCheckpoint:
                 if dual_name in self.description:
                     raise ValueError(f"{name}: weight_dual_scale is declared but missing from the shards")
                 self.single_scale_mx4 = True
-            elif scheme == MX4_SINGLE_SCHEME and dual_name in self.tensors:
+            elif scheme in {MX4_SINGLE_SCHEME, *MX4_W4A8_SCHEMES} and dual_name in self.tensors:
                 raise ValueError(f"{name}: single-scale MXFP4 must not provide weight_dual_scale")
         self.schemes = frozenset(
             self.description[name]
@@ -253,7 +267,7 @@ class OfflineComponentCheckpoint:
             for name in self.tensors:
                 scheme = self.description.get(name, "FLOAT")
                 kind = name.rpartition(".")[2]
-                if kind == "bias":
+                if kind in {"bias", "mul_scale"}:
                     scheme = "FLOAT"
                 if scheme != "FLOAT" and kind != "weight":
                     continue
@@ -300,7 +314,7 @@ def resolve_offline_components(
         if not isinstance(supplied_paths, dict) or not supplied_paths:
             raise ValueError("offline_quantization requires path or nonempty components")
         paths = supplied_paths
-    if unknown_components := set(paths) - {"transformer", "video_vae", "audio_vae"}:
+    if unknown_components := set(paths) - {"transformer", "video_vae", "audio_vae", "text_encoder"}:
         raise ValueError(f"unsupported offline components: {sorted(unknown_components)}")
     checkpoints = {name: OfflineComponentCheckpoint(path) for name, path in paths.items()}
     for checkpoint in checkpoints.values():

@@ -113,6 +113,17 @@ class _PinnedSlabPlan:
         return sum(self.allocations)
 
 
+class PinnedHostAllocationError(RuntimeError):
+    """Pinned-host storage allocation failed from an out-of-memory condition."""
+
+
+_PINNED_HOST_OOM_TOKENS = ("207001", "el0004", "out of memory", "failed to allocate memory")
+
+
+def _is_pinned_host_oom(exc: BaseException) -> bool:
+    return isinstance(exc, MemoryError) or any(token in str(exc).lower() for token in _PINNED_HOST_OOM_TOKENS)
+
+
 class _PinnedSlabAllocationError(RuntimeError):
     """A packed pinned allocation failed before any module storage changed."""
 
@@ -266,7 +277,13 @@ def _copy_groups_to_cpu(
             storage_view = _physical_storage_view(group.source)
             master = storage_view.detach() if storage_view.device.type == "cpu" else storage_view.to("cpu")
             if pin_memory and not master.is_pinned():
-                master = master.pin_memory()
+                try:
+                    master = master.pin_memory()
+                except (RuntimeError, MemoryError) as exc:
+                    if not _is_pinned_host_oom(exc):
+                        raise
+                    groups.clear()
+                    raise PinnedHostAllocationError("Pinned host storage allocation failed") from exc
             groups.append(_StorageGroup(master=master, bindings=group.bindings))
         return groups
 

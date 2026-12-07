@@ -33,6 +33,7 @@ from vllm_omni.diffusion.models.minimax_h3.quality_policy import MINIMAX_H3_HIGH
 from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
 from vllm_omni.diffusion.sampler import SamplingState
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -2852,7 +2853,17 @@ def test_video_vae_can_load_on_cpu_for_staged_gpu_residency(monkeypatch):
     assert video_vae._device_target.type == "meta"
 
 
-def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch):
+@pytest.mark.parametrize(
+    "device_type",
+    [
+        "cuda",
+        pytest.param(
+            "npu",
+            marks=pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU"),
+        ),
+    ],
+)
+def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch, device_type):
     from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 
     class FakeRemote(torch.nn.Module):
@@ -2880,7 +2891,7 @@ def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch):
 
     video_vae = vae_module.MiniMaxH3VideoVAE(
         "unused",
-        device=torch.device("cuda"),
+        device=torch.device(device_type),
         load_device=torch.device("cpu"),
     )
     video_vae.load_to_device()
@@ -2888,11 +2899,120 @@ def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch):
 
     stager_cls.assert_called_once_with(
         video_vae.remote,
-        torch.device("cuda"),
+        torch.device(device_type),
         pin_memory=True,
     )
     stager.load.assert_called_once_with()
     stager.offload.assert_called_once_with()
+
+
+def test_vae_stager_pin_oom_isolation_and_partial_cleanup(monkeypatch):
+    import weakref
+
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+    from vllm_omni.diffusion.offloader import module_residency
+
+    monkeypatch.setattr(module_residency.current_omni_platform, "is_rocm", lambda: False)
+    original = vae_module.PinnedModuleStager
+    for factory in ("Stream", "Event"):
+        calls: list[bool] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                vae_module,
+                "PinnedModuleStager",
+                lambda m, d, *, pin_memory: calls.append(pin_memory) or original(m, d, pin_memory=pin_memory),
+            )
+            mp.setattr(module_residency.current_omni_platform, "Stream", lambda: object())
+            mp.setattr(module_residency.current_omni_platform, "Event", lambda: object())
+            mp.setattr(
+                module_residency.current_omni_platform,
+                factory,
+                lambda: (_ for _ in ()).throw(RuntimeError("out of memory")),
+            )
+            with pytest.raises(RuntimeError, match="out of memory"):
+                vae_module._create_vae_stager(torch.nn.Linear(2, 2), torch.device("cpu"), pin_memory=True, label="dev")
+        assert calls == [True]
+
+    monkeypatch.setattr(module_residency.current_omni_platform, "Stream", lambda: object())
+    monkeypatch.setattr(module_residency.current_omni_platform, "Event", lambda: object())
+    module = torch.nn.Module()
+    module.first, module.second = torch.nn.Parameter(torch.ones(2)), torch.nn.Parameter(torch.ones(3))
+    pin_calls, pinned_ref, pin_err, retries = [], None, ["out of memory"], []
+
+    def fake_pin(tensor, *_args, **_kwargs):
+        nonlocal pinned_ref
+        pin_calls.append(tensor)
+        if len(pin_calls) == 2 or pin_err[0] != "out of memory":
+            raise RuntimeError(pin_err[0])
+        pinned = tensor.clone()
+        pinned_ref = weakref.ref(pinned)
+        return pinned
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fake_pin)
+
+    def tracked(m, d, *, pin_memory):
+        if not pin_memory:
+            if not retries:
+                assert pinned_ref is not None and pinned_ref() is None
+            retries.append(pin_memory)
+        return original(m, d, pin_memory=pin_memory)
+
+    monkeypatch.setattr(vae_module, "PinnedModuleStager", tracked)
+    assert vae_module._create_vae_stager(module, torch.device("cpu"), pin_memory=True, label="partial") is not None
+    assert len(pin_calls) == 2 and retries == [False]
+
+    pin_err[0] = "aclrtMallocHostWithCfg: invalid argument"
+    with pytest.raises(RuntimeError, match="invalid argument"):
+        vae_module._create_vae_stager(module, torch.device("cpu"), pin_memory=True, label="invalid-arg")
+
+    pin_err[0] = "aclrtMallocHostWithCfg failed, error code: 207001"
+    assert vae_module._create_vae_stager(module, torch.device("cpu"), pin_memory=True, label="207001") is not None
+    assert retries == [False, False]
+
+
+def test_vae_stager_video_split_and_audio_fallback(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    class FakeSplitRemote(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            for part in ("encoder", "quant_conv", "post_quant_conv", "decoder"):
+                setattr(self.model, part, torch.nn.Linear(1, 1))
+
+    pinned_stager, fallback_stager, calls = Mock(), Mock(), []
+
+    def fake_stager(_module, _device, *, pin_memory):
+        calls.append(pin_memory)
+        if len(calls) == 1:
+            return pinned_stager
+        if pin_memory:
+            raise vae_module.PinnedHostAllocationError("Pinned host storage allocation failed")
+        return fallback_stager
+
+    monkeypatch.setattr(
+        vae_module,
+        "_load_component_config",
+        lambda _p: {"latent_channels": 1, "latents_mean": [0.0], "latents_std": [1.0], "sample_rate": 32000},
+    )
+    monkeypatch.setattr(vae_module, "_load_remote_component", lambda _p, _c, *, trust_remote_code: FakeSplitRemote())
+    monkeypatch.setattr(vae_module, "PinnedModuleStager", fake_stager)
+
+    video_vae = vae_module.MiniMaxH3VideoVAE("unused", device=torch.device("cuda"), load_device=torch.device("cpu"))
+    assert calls == [True, True, False]
+    assert video_vae._encoder_stager is pinned_stager and video_vae._decoder_stager is fallback_stager
+
+    calls.clear()
+    audio_vae = vae_module.MiniMaxH3AudioVAE("unused", device=torch.device("cuda"), load_device=torch.device("cpu"))
+    assert calls == [True] and audio_vae._stager is pinned_stager
+    audio_oom = vae_module.MiniMaxH3AudioVAE("unused", device=torch.device("cuda"), load_device=torch.device("cpu"))
+    assert calls == [True, True, False] and audio_oom._stager is fallback_stager
+
+    monkeypatch.setattr(
+        vae_module, "PinnedModuleStager", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("backend error"))
+    )
+    with pytest.raises(RuntimeError, match="backend error"):
+        vae_module.MiniMaxH3AudioVAE("unused", device=torch.device("cuda"), load_device=torch.device("cpu"))
 
 
 def test_remote_component_refuses_untrusted_checkpoint_code(monkeypatch):
